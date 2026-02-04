@@ -11,12 +11,190 @@ The Redis Flink Connector is a highly performant, scalable Flink Source and Sink
 connector for Redis. It is designed and built to provide a simple, scalable means of
 using Redis as a source and Sink for your stream-processing use cases in Flink.
 
+== Topics
+
+A *topic* in the Redis Flink Connector is a logical stream of data that is physically implemented as a collection of Redis Streams. Topics provide a familiar abstraction similar to Kafka topics, making it easier to work with Redis Streams in a distributed streaming context.
+
+=== How Topics Work
+
+When you configure a topic with a name (e.g., `"orders"`) and a number of partitions (e.g., `4`), the connector creates multiple Redis Stream keys following the pattern:
+
+----
+<topicName>:<partitionNumber>
+----
+
+For example, a topic named `"orders"` with 4 partitions creates these Redis Stream keys:
+
+* `orders:0`
+* `orders:1`
+* `orders:2`
+* `orders:3`
+
+=== Partitioning and Message Distribution
+
+Messages are distributed across partitions based on their *key*. The connector uses a hash-based partitioning strategy:
+
+----
+partition = abs(key.hashCode()) % numPartitions
+----
+
+This ensures that:
+
+* Messages with the same key always go to the same partition (maintaining ordering per key)
+* Messages are evenly distributed across partitions for load balancing
+* Each partition can be processed independently by different Flink task instances
+
+=== Consumer Groups
+
+For source connectors, topics work with Redis Stream consumer groups. Each consumer group maintains its own read position across all partitions of a topic, enabling:
+
+* Multiple independent consumers to read from the same topic
+* Automatic tracking of which messages have been processed
+* Exactly-once processing semantics when combined with Flink checkpointing
+
+=== Configuration Example
+
+[source,java]
+----
+// Sink configuration - writes to a topic with 4 partitions
+RedisSinkConfig sinkConfig = RedisSinkConfig.builder()
+        .host("redis")
+        .topicName("orders")           // Topic name
+        .numPartitions(4)              // Number of partitions
+        .build();
+
+// Source configuration - reads from a topic with 4 partitions
+RedisSourceConfig sourceConfig = RedisSourceConfig.builder()
+        .host("redis")
+        .topicName("orders")           // Same topic name
+        .consumerGroup("order-processor") // Consumer group name
+        .numPartitions(4)              // Must match the topic's partitions
+        .build();
+----
+
+=== Benefits of Topics
+
+* *Scalability*: Distribute load across multiple Redis Stream keys and Flink task instances
+* *Ordering*: Maintain message ordering within each partition (per key)
+* *Parallelism*: Process different partitions concurrently
+* *Fault Tolerance*: Isolate failures to individual partitions
+* *Cluster Support*: Spread partitions across a Redis Cluster for horizontal scaling
+
 == Partitioned Streams
 
 The Redis Flink Connector supports partitioned streams, allowing you to configure how many
 separate partitions you want for your stream of data. This allows you to scale your stream
 across a Redis Cluster, allowing Flink to manage the work of coordinating which consumer
 owns which stream.
+
+== Parallelism vs Partitions
+
+Understanding the relationship between Flink parallelism and topic partitions is crucial for optimal performance and resource utilization.
+
+=== Sink Behavior
+
+[cols="1,1,2",options="header"]
+|===
+| **Partitions** | **Parallelism** | **Behavior**
+| 1 | 3 | Similar to 1-1 configuration, but opens 3 connections to Redis
+| 3 | 1 | Data is partitioned across 3 streams, but only 1 connection is opened
+| 3 | 4 | Data is partitioned across 3 streams, 4 connections are opened
+|===
+
+*Key Points for Sink:*
+
+* Increasing or decreasing parallelism scales writes to Redis accordingly
+* Data partitioning is determined by the number of partitions, not parallelism
+* More parallel tasks than partitions will result in multiple connections, but data distribution remains based on partition count
+
+=== Source Behavior
+
+[cols="1,1,2",options="header"]
+|===
+| **Partitions** | **Parallelism** | **Behavior**
+| 1 | 3 | 3 connections created, but 2 sit idle with a single consumer group
+| 3 | 1 | 3 consumer groups with 1 consumer each. Uses single connection, blocks for 500ms on each stream in round-robin fashion
+| 3 | 4 | Similar to 3-3 configuration (not 4 connections). Extra parallelism has no effect
+|===
+
+*Key Points for Source:*
+
+* *Parallelism < Partitions*: Some connections will be shared between consumer groups in round-robin fashion
+* *Parallelism = Partitions*: Optimal configuration - each parallel task handles one partition
+* *Parallelism > Partitions*: Additional parallelism has no effect; extra connections sit idle
+
+*Recommendation:* For best performance, set parallelism equal to the number of partitions for source connectors.
+
+== Checkpointing Behavior
+
+The Redis Flink Connector's behavior is tightly integrated with Flink's checkpointing mechanism, providing different guarantees for sources and sinks.
+
+=== Source Checkpointing
+
+Messages are consumed from the source and acknowledged to Redis when `requireAck(true)` is set (default behavior).
+
+*Acknowledgment Timing:*
+
+* Messages are acknowledged on checkpoint completion
+* If messages are processed but the component fails before checkpoint, messages will be redelivered
+* You may need to implement deduplication logic in your application to handle redelivered messages
+
+*At-Least-Once Guarantee:*
+
+In case of failure before checkpoint:
+
+1. Messages that were consumed but not yet checkpointed will be redelivered
+2. This ensures no message loss, but may result in duplicate processing
+3. Implement idempotent processing or deduplication to handle this scenario
+
+=== Sink Checkpointing
+
+The sink offers two buffering strategies that affect when data is written to Redis:
+
+==== Buffer-Based Flushing
+
+When `flushOnCheckpoint(false)` (default):
+
+[source,java]
+----
+RedisSinkConfig config = RedisSinkConfig.builder()
+        .host("redis")
+        .topicName("output")
+        .numPartitions(3)
+        .flushOnCheckpoint(false)
+        .numMessagesToBuffer(100)      // Flush after 100 messages
+        .flushIntervalMillis(5000)     // Or flush every 5 seconds
+        .build();
+----
+
+* Messages are buffered in memory
+* Flushed to Redis when buffer reaches `numMessagesToBuffer` messages
+* Can also flush periodically using `flushIntervalMillis`
+* Provides better throughput but messages may be lost on failure before flush
+
+==== Checkpoint-Based Flushing
+
+When `flushOnCheckpoint(true)`:
+
+[source,java]
+----
+RedisSinkConfig config = RedisSinkConfig.builder()
+        .host("redis")
+        .topicName("output")
+        .numPartitions(3)
+        .flushOnCheckpoint(true)
+        .build();
+----
+
+* Messages are buffered inside the connector
+* Written to Redis only on checkpoint completion
+* Provides stronger delivery guarantees aligned with Flink's checkpointing
+* May have lower throughput due to less frequent writes
+
+*Choosing a Strategy:*
+
+* Use `flushOnCheckpoint(true)` for stronger consistency guarantees
+* Use `flushOnCheckpoint(false)` with buffering for higher throughput when some data loss is acceptable
 
 == Exactly-Once Semantics
 
