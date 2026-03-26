@@ -4,7 +4,7 @@
 :project-owner:      redis-field-engineering
 :project-name:       redis-flink-connector
 :project-group:      com.redis
-:project-version: 0.0.17-2.0
+:project-version: 0.0.21-2.0
 :dist-repo-name:     redis-flink-connector-dist
 
 The Redis Flink Connector is a highly performant, scalable Flink Source and Sink
@@ -131,13 +131,15 @@ The Redis Flink Connector's behavior is tightly integrated with Flink's checkpoi
 
 === Source Checkpointing
 
-Messages are consumed from the source and acknowledged to Redis when `requireAck(true)` is set (default behavior).
+Messages are consumed from the source according to the configured `ackStrategy`.
 
 *Acknowledgment Timing:*
 
-* Messages are acknowledged on checkpoint completion
-* If messages are processed but the component fails before checkpoint, messages will be redelivered
-* You may need to implement deduplication logic in your application to handle redelivered messages
+* `ON_CHECKPOINT`: messages are acknowledged on checkpoint completion
+* `ON_EMIT`: messages are acknowledged after each emitted record
+* `NOACK`: messages are read with `XREADGROUP ... NOACK` and never enter the pending list
+
+With `ON_CHECKPOINT`, if messages are processed but the component fails before checkpoint, messages will be redelivered. You may need to implement deduplication logic in your application to handle redelivered messages.
 
 *At-Least-Once Guarantee:*
 
@@ -146,6 +148,7 @@ In case of failure before checkpoint:
 1. Messages that were consumed but not yet checkpointed will be redelivered
 2. This ensures no message loss, but may result in duplicate processing
 3. Implement idempotent processing or deduplication to handle this scenario
+4. `ON_EMIT` trades a smaller replay window for weaker guarantees than checkpoint-aligned acknowledgment
 
 === Sink Checkpointing
 
@@ -236,7 +239,7 @@ The following table describes the fields in that class:
 | `topicName`          | `String`            | N/A                            | Yes
 | `numPartitions`      | `int`               | N/A                            | Yes
 | `useClusterApi`      | `boolean`           | `false`                        | No
-| `requireAck`         | `boolean`           | `true`                         | No
+| `ackStrategy`        | `RedisAckStrategy`  | `ON_CHECKPOINT`                | No
 | `startingId`         | `StreamEntryID`     | `StreamEntryID.XGROUP_LAST_ENTRY` | No
 |`failedDeserializationStreamName` | `String`            | `""` | No
 |`useTls` | `boolean` | `false` | No
@@ -300,6 +303,27 @@ TypeInformation<RedisMessage> typeInfo = TypeInformation.of(RedisMessage.class);
 String sourceName = "Redis to Redis";
 env.fromSource(sourceBuilder.build(), WatermarkStrategy.noWatermarks(), sourceName, typeInfo).sinkTo(sinkBuilder.build());
 ----
+
+== Using the Redis JSON Sink
+
+The connector also supports writing POJOs directly to Redis JSON documents via `RedisJsonSinkBuilder`. This is useful when you want each record stored as a JSON document instead of a Redis Stream entry.
+
+A `RedisJsonSinkConfig` supports the standard connection and buffering settings plus JSON-specific options such as `jsonPath` and `ttlSeconds`.
+
+[source,java]
+----
+RedisJsonSinkConfig jsonSinkConfig = RedisJsonSinkConfig.builder()
+        .host("redis")
+        .jsonPath("$")
+        .ttlSeconds(300)
+        .build();
+
+RedisJsonSinkBuilder<Order> jsonSinkBuilder =
+        new RedisJsonSinkBuilder<>(new RedisJsonObjectSerializer<>(), jsonSinkConfig)
+                .keyExtractor(Order::getId);
+----
+
+Use `jsonPath` to control where the payload is written inside the document and `ttlSeconds` when you want Redis to expire the document automatically.
 
 == Serializers and Keys
 
@@ -402,4 +426,4 @@ To report bugs, request features, or receive assistance, please https://github.c
 
 == License
 
-{name} is licensed under the Business Source License 1.1. Copyright (C) 2024 Redis, Inc. See link:LICENSE.md[LICENSE] for details.
+{name} is licensed under the Business Source License 1.1. Copyright (C) 2024 Redis, Inc. See link:LICENCE.md[LICENSE] for details.
