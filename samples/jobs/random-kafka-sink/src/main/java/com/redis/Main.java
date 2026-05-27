@@ -1,5 +1,6 @@
 package com.redis;
 
+import org.apache.flink.api.common.serialization.SerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -30,8 +31,18 @@ public class Main {
                 .setRecordSerializer(
                         KafkaRecordSerializationSchema.<String>builder()
                                 .setTopic(kafkaTopic) // Kafka topic
-                                .setKeySerializationSchema(String::getBytes) // Serialize key
-                                .setValueSerializationSchema(String::getBytes) // Serialize value
+                                .setKeySerializationSchema(new SerializationSchema<String>() {
+                                    @Override
+                                    public byte[] serialize(String s) {
+                                        return s.getBytes();
+                                    }
+                                }) // Serialize key
+                                .setValueSerializationSchema(new SerializationSchema<String>() {
+                                    @Override
+                                    public byte[] serialize(String s) {
+                                        return s.getBytes();
+                                    }
+                                }) // Serialize value
                                 .build()
                 )
                 .build();
@@ -39,13 +50,14 @@ public class Main {
 
         // Add a sink to write the random data to Kafka
         randomDataStream.sinkTo(kafkaSink);
+        env.enableCheckpointing(5000);
 
         // Execute the Flink job
         env.execute("Random -> Kafka");
     }
 
     // Custom source to generate random strings
-    private static class RandomStringSource extends org.apache.flink.streaming.api.functions.source.RichParallelSourceFunction<String> {
+    private static class RandomStringSource extends org.apache.flink.streaming.api.functions.source.legacy.RichSourceFunction<String> {
 
         private volatile boolean running = true;
         private final Random random = new Random();

@@ -29,10 +29,9 @@ public class Main {
         System.out.println("Setting global config");
 
         globalConfig.setString("redis.host", "redis");
-        globalConfig.setInteger("redis.port", 6379);
+//        globalConfig.setInteger("redis.port", 6379);
 
         JedisPooled jedis = new JedisPooled("redis", 6379);
-        jedis.unlink("test:0");
 
         jedis.xgroupCreate("test:0", "test-group", StreamEntryID.XGROUP_LAST_ENTRY, true);
         jedis.xadd("test:0", StreamEntryID.NEW_ENTRY, Map.of("key", "value"));
@@ -55,27 +54,5 @@ public class Main {
 //                .sinkTo(sink);
 
         env.execute("Flink Redis Stream Source");
-    }
-
-
-    public static final class RedisSourceTokenizer extends RichFlatMapFunction<Map<String,String>, Integer>{
-
-        private transient JedisPooled jedis;
-
-        @Override
-        public void flatMap(Map<String,String> value, Collector<Integer> collector) throws Exception {
-            jedis.incr("count");
-            if(value != null){
-                jedis.xadd("test:0", StreamEntryID.NEW_ENTRY, value);
-            }
-        }
-
-        @Override
-        public void open(Configuration parameters) {
-            ExecutionConfig.GlobalJobParameters globalParams = getRuntimeContext().getExecutionConfig().getGlobalJobParameters();
-            Map<String, String> paramMap = globalParams.toMap();
-
-            jedis = new JedisPooled(paramMap.get("redis.host"), Integer.parseInt(paramMap.get( "redis.port")));
-        }
     }
 }

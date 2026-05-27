@@ -4,7 +4,7 @@
 :project-owner:      redis-field-engineering
 :project-name:       redis-flink-connector
 :project-group:      com.redis
-:project-version: 0.0.21-2.0
+:project-version: 0.0.24-2.0
 :dist-repo-name:     redis-flink-connector-dist
 
 The Redis Flink Connector is a highly performant, scalable Flink Source and Sink
@@ -244,6 +244,7 @@ The following table describes the fields in that class:
 |`failedDeserializationStreamName` | `String`            | `""` | No
 |`useTls` | `boolean` | `false` | No
 |`mtlsParameters` | `MtlsParameters` | `null` | No
+|`otelServiceName` | `String` | `null` | No
 |===
 
 You can then initialize the Source Builder using:
@@ -252,6 +253,8 @@ You can then initialize the Source Builder using:
 ----
 RedisSourceBuilder<RedisMessage> sourceBuilder = new RedisSourceBuilder<>(sourceConfig, new RedisMessageDeserializer());
 ----
+
+Set `otelServiceName` to enable source-side OpenTelemetry spans for `XREADGROUP`, `emit-record`, and `XACK` when the incoming Redis stream entries already carry trace metadata.
 
 After that, all that's left is to use your environment to add the source to your pipeline:
 
@@ -266,11 +269,9 @@ String sourceName = "Redis to Redis";
 env.fromSource(sourceBuilder.build(), WatermarkStrategy.noWatermarks(), sourceName, typeInfo).sinkTo(sinkBuilder.build());
 ----
 
-== Using the Redis Stream Sink
+== Shared Sink Configuration
 
-To use the Redis Stream Sink, you can initialize a `RedisSinkConfig` object with the following:
-
-The following table describes the fields in that class:
+The Redis Flink Connector ships three sinks - the Stream sink (`RedisSinkConfig` / `RedisSink`), the JSON sink (`RedisJsonSinkConfig` / `RedisJsonSink`), and the Hash sink (`RedisHashSinkConfig` / `RedisHashSink`). All three configs extend an `AbstractRedisSinkConfig` base that exposes the shared connection, buffering, error-stream, and tracing fields below. Each sink-specific section further down only lists the fields that are unique to that sink.
 
 [cols="1,1,1,1,1",options="header"]
 |===
@@ -279,15 +280,28 @@ The following table describes the fields in that class:
 | `port`               | `int`               | `6379`                         | No           | the Redis port
 | `password`           | `String`            | `""` (empty string)            | No           | the Redis password
 | `user`               | `String`            | `"default"`                    | No           | the Redis user
-| `topicName`          | `String`            | N/A                            | Yes          | the Topic Name
-| `numPartitions`      | `int`               | N/A                            | Yes          | the number of partitions
 | `flushOnCheckpoint`  | `boolean`           | `false`                        | No           | whether to flush writes on checkpoint
 | `numMessagesToBuffer` | `int`              | `0`                            | No           | number of messages to buffer before flushing (when > 0)
 | `flushIntervalMillis` | `int`              | `0`                            | No           | time interval in milliseconds for periodic flushing (when > 0)
-| `failedSerializationStreamName` | `String`            | `""` (empty string) | No           | the stream name to serialization errors to
-|`useTls` | `boolean` | `false` | No | whether to use TLS
-|`mtlsParameters` | `MtlsParameters` | `null` | No | parameters to use for mTLS
-|`traceConfiguration` | `SinkTraceConfiguration` | `null` | No | configuration for tracing events processed by the sink
+| `failedSerializationStreamName` | `String`  | `null`                         | No           | the stream name to write serialization errors to
+| `useTls`             | `boolean`           | `false`                        | No           | whether to use TLS
+| `mtlsParameters`     | `RedisMtlsParameters` | `null`                       | No           | parameters to use for mTLS
+| `traceConfiguration` | `SinkTraceConfiguration` | `null`                    | No           | configuration for tracing events processed by the sink
+| `otelServiceName`    | `String`            | `null`                         | No           | service name used for OpenTelemetry spans emitted by the sink
+|===
+
+Every sink config exposes these via its Lombok `@SuperBuilder`, so a builder call like `.host("redis").useTls(true).flushOnCheckpoint(true)` works identically across `RedisSinkConfig`, `RedisJsonSinkConfig`, and `RedisHashSinkConfig`.
+
+== Using the Redis Stream Sink
+
+The Stream sink writes each record as an entry on a partitioned Redis stream (via `XADD`). `RedisSinkConfig` adds the following fields on top of the <<_shared_sink_configuration,shared configuration>>:
+
+[cols="1,1,1,1,1",options="header"]
+|===
+| **Field**       | **Type**  | **Default Value** | **Required** | **description**
+| `topicName`     | `String`  | N/A               | Yes          | the Topic Name
+| `numPartitions` | `int`     | N/A               | Yes          | the number of partitions
+| `useClusterApi` | `boolean` | `false`           | No           | use the Redis cluster API
 |===
 
 You then have to initialize the builder and sink to it:
@@ -306,24 +320,62 @@ env.fromSource(sourceBuilder.build(), WatermarkStrategy.noWatermarks(), sourceNa
 
 == Using the Redis JSON Sink
 
-The connector also supports writing POJOs directly to Redis JSON documents via `RedisJsonSinkBuilder`. This is useful when you want each record stored as a JSON document instead of a Redis Stream entry.
+The JSON sink writes each record as a Redis JSON document via `JSON.SET`, transactionally combined with an optional `EXPIRE`. `RedisJsonSinkConfig` adds the following fields on top of the <<_shared_sink_configuration,shared configuration>>:
 
-A `RedisJsonSinkConfig` supports the standard connection and buffering settings plus JSON-specific options such as `jsonPath` and `ttlSeconds`.
+[cols="1,1,1,1,1",options="header"]
+|===
+| **Field**    | **Type** | **Default Value** | **Required** | **description**
+| `jsonPath`   | `String` | `"$"`             | No           | JSON path the document is written to
+| `ttlSeconds` | `long`   | `0`               | No           | TTL in seconds applied to the key (`0` = no expiration)
+|===
+
+Provide a `RedisJsonSerializer<T>` to control the JSON payload (the default `RedisJsonObjectSerializer<T>` lets Jedis serialize your POJO directly), and a `RedisKeyExtractor<T>` to pick the Redis key per record:
 
 [source,java]
 ----
-RedisJsonSinkConfig jsonSinkConfig = RedisJsonSinkConfig.builder()
+RedisJsonSinkConfig config = RedisJsonSinkConfig.builder()
         .host("redis")
-        .jsonPath("$")
         .ttlSeconds(300)
         .build();
 
-RedisJsonSinkBuilder<Order> jsonSinkBuilder =
-        new RedisJsonSinkBuilder<>(new RedisJsonObjectSerializer<>(), jsonSinkConfig)
-                .keyExtractor(Order::getId);
+RedisJsonSink<Order> sink = new RedisJsonSinkBuilder<Order>(
+        new RedisJsonObjectSerializer<>(), config)
+    .keyExtractor(order -> "order:" + order.getId())
+    .build();
+
+env.fromCollection(orders).sinkTo(sink);
 ----
 
-Use `jsonPath` to control where the payload is written inside the document and `ttlSeconds` when you want Redis to expire the document automatically.
+See `samples/jobs/json-sink/` and `./example-json-sink.sh` for an end-to-end demo against the Docker compose stack.
+
+== Using the Redis Hash Sink
+
+The Hash sink writes each record as a Redis Hash via `HSET`, transactionally combined with an optional `EXPIRE`. `RedisHashSinkConfig` adds the following fields on top of the <<_shared_sink_configuration,shared configuration>>:
+
+[cols="1,1,1,1,1",options="header"]
+|===
+| **Field**    | **Type** | **Default Value** | **Required** | **description**
+| `ttlSeconds` | `long`   | `0`               | No           | TTL in seconds applied to the key (`0` = no expiration)
+|===
+
+Provide a `RedisHashSerializer<T>` (returns `Map<String,String>`) to control the hash field layout. The default `RedisHashObjectSerializer<T>` flattens your POJO to a `Map<String,String>` via Jackson, using JavaBean getters as field names:
+
+[source,java]
+----
+RedisHashSinkConfig config = RedisHashSinkConfig.builder()
+        .host("redis")
+        .ttlSeconds(300)
+        .build();
+
+RedisHashSink<Order> sink = new RedisHashSinkBuilder<Order>(
+        new RedisHashObjectSerializer<>(), config)
+    .keyExtractor(order -> "order:" + order.getId())
+    .build();
+
+env.fromCollection(orders).sinkTo(sink);
+----
+
+See `samples/jobs/hash-sink/` and `./example-hash-sink.sh` for an end-to-end demo against the Docker compose stack.
 
 == Serializers and Keys
 
