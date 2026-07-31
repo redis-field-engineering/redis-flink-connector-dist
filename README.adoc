@@ -4,12 +4,16 @@
 :project-owner:      redis-field-engineering
 :project-name:       redis-flink-connector
 :project-group:      com.redis
-:project-version: 0.0.24-2.0
+:project-version: 0.0.26-2.0
 :dist-repo-name:     redis-flink-connector-dist
 
 The Redis Flink Connector is a highly performant, scalable Flink Source and Sink
 connector for Redis. It is designed and built to provide a simple, scalable means of
 using Redis as a source and Sink for your stream-processing use cases in Flink.
+
+Full documentation, including a reference of the Redis keys, metadata fields and metrics the connector
+uses, is published at
+https://redis-field-engineering.github.io/redis-flink-connector/[redis-field-engineering.github.io/redis-flink-connector].
 
 == Topics
 
@@ -215,7 +219,7 @@ Add the following to your `build.gradle` file
 .build.gradle
 ----
 dependencies {
-    implementation '{project-group}:{project-name}-spring:{project-version}'
+    implementation '{project-group}:{project-name}:{project-version}'
 }
 ----
 
@@ -245,6 +249,8 @@ The following table describes the fields in that class:
 |`useTls` | `boolean` | `false` | No
 |`mtlsParameters` | `MtlsParameters` | `null` | No
 |`otelServiceName` | `String` | `null` | No
+|`xReadBlockTimeMillis` | `int` | `500` | No
+|`connectionOptions` | `RedisConnectionOptions` | see <<_connection_options,Connection Options>> | No
 |===
 
 You can then initialize the Source Builder using:
@@ -288,6 +294,7 @@ The Redis Flink Connector ships three sinks - the Stream sink (`RedisSinkConfig`
 | `mtlsParameters`     | `RedisMtlsParameters` | `null`                       | No           | parameters to use for mTLS
 | `traceConfiguration` | `SinkTraceConfiguration` | `null`                    | No           | configuration for tracing events processed by the sink
 | `otelServiceName`    | `String`            | `null`                         | No           | service name used for OpenTelemetry spans emitted by the sink
+| `connectionOptions`  | `RedisConnectionOptions` | see <<_connection_options,Connection Options>> | No | connection pool and socket timeout settings
 |===
 
 Every sink config exposes these via its Lombok `@SuperBuilder`, so a builder call like `.host("redis").useTls(true).flushOnCheckpoint(true)` works identically across `RedisSinkConfig`, `RedisJsonSinkConfig`, and `RedisHashSinkConfig`.
@@ -376,6 +383,68 @@ env.fromCollection(orders).sinkTo(sink);
 ----
 
 See `samples/jobs/hash-sink/` and `./example-hash-sink.sh` for an end-to-end demo against the Docker compose stack.
+
+== Connection Options
+
+Both the source and the sink accept a `RedisConnectionOptions` object covering connection pooling and
+socket timeouts. The defaults are chosen so that a source or sink which has been idle does not hand a
+connection that the peer has already closed to its next command, and you should not normally need to
+change them.
+
+[cols="1,1,1,1,2",options="header"]
+|===
+| **Field** | **Type** | **Default Value** | **Required** | **description**
+| `testWhileIdle` | `boolean` | `true` | No | `PING` idle pooled connections. This is both the liveness check, so a connection the peer has closed is discarded rather than handed to a command, and a keepalive: the `PING` is real traffic that resets Redis' own `idle` counter and refreshes idle timers on anything in between.
+| `timeBetweenEvictionRunsMillis` | `long` | `30000` | No | how often the idle evictor runs, and therefore the keepalive cadence. Must be shorter than the shortest idle timeout on the path to Redis
+| `minEvictableIdleMillis` | `long` | `-1` (never) | No | close idle connections once they have been idle this long, regardless of health. Disabled by default, so a healthy connection is kept and a sink resuming after a quiet period does not pay a reconnect. Any non-positive value means never
+| `maxTotal` | `int` | `8` | No | maximum connections per pool. One pool is created per source reader and per sink writer subtask
+| `maxWaitMillis` | `long` | `30000` | No | how long to wait for a connection when the pool is exhausted. Bounded so exhaustion surfaces as an error instead of blocking indefinitely
+| `connectionTimeoutMillis` | `int` | `2000` | No | socket connect timeout
+| `socketTimeoutMillis` | `int` | `2000` | No | socket read timeout for non-blocking commands. Raise this if you write large payloads to a heavily loaded server
+| `blockingSocketTimeoutMillis` | `int` | derived | No | socket read timeout applied while a blocking command such as `XREADGROUP` is in flight. Derived as `xReadBlockTimeMillis` plus 5000 ms. A value of `0` means an infinite socket timeout and is not recommended
+|===
+
+=== Idle Connections
+
+If a source or sink can sit idle for long periods, the connection it holds may be closed underneath it
+by any of:
+
+* Redis' own `timeout` setting, which closes idle client connections.
+* A load balancer or NAT gateway reaping idle flows. AWS NLB defaults to 350 seconds, and NAT gateways
+  are typically shorter still.
+* OS TCP keepalive giving up. Jedis enables `SO_KEEPALIVE`, and Linux only starts probing after
+  `net.ipv4.tcp_keepalive_time`, 7200 seconds by default, which is why symptoms often appear after
+  several hours of inactivity.
+
+Left unhandled this surfaces on the first write or read after the quiet period as
+`JedisConnectionException: Broken pipe` or `JedisConnectionException: Unexpected end of stream`, with
+which of the two depending only on whether the peer closed gracefully or sent an RST.
+
+With the defaults above the evictor `PING`s an idle connection every 30 seconds. That `PING` is ordinary
+traffic, so it resets Redis' own idle counter and refreshes idle timers on any load balancer or NAT
+gateway in between, keeping the connection alive rather than letting it be reaped. Healthy connections
+are not recycled on age, so a sink that resumes after a quiet period reuses its existing connection
+instead of paying a TCP, TLS and `AUTH` round trip on its first write. An actively used connection is
+never a candidate for eviction at all, because every completed write returns it to the pool and resets
+its idle clock.
+
+Writers additionally retry a command once if it fails with a connection-level error, so a connection
+that dies between validation and use does not fail the Flink task.
+
+If you still see these errors, check whether something on the path is reaping connections faster than
+the evictor runs - Redis' own `timeout` (`CONFIG GET timeout`), or a load balancer or NAT gateway idle
+timeout - and lower `timeBetweenEvictionRunsMillis` below that value.
+
+== Source Resilience
+
+If the stream a source is reading from is deleted while a job is running, Redis starts answering
+`XREADGROUP` with a `NOGROUP` error because the consumer group went with it. The source absorbs that,
+recreates the consumer group, and keeps running rather than letting the error propagate and crash the
+subtask, which would otherwise block every checkpoint and stall acking across all partitions.
+
+A blocking `XREADGROUP` also cannot park forever on a connection whose packets are being silently
+dropped, because `blockingSocketTimeoutMillis` is derived to a bounded value rather than left at
+Jedis' infinite default. See <<_connection_options,Connection Options>>.
 
 == Serializers and Keys
 

@@ -3,7 +3,7 @@ plugins{
 }
 
 dependencies {
-    implementation 'com.redis:redis-flink-connector:0.0.24-2.0'
+    implementation 'com.redis:redis-flink-connector:0.0.26-2.0'
     implementation 'redis.clients:jedis:5.2.0'
     implementation 'org.apache.flink:flink-streaming-java:2.0.0'
     implementation 'org.objenesis:objenesis:2.1'

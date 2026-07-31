@@ -35,6 +35,7 @@ public class Main {
                 .host("redis")
                 .topicName("test")
                 .numPartitions(4)
+                .otelServiceName("flink-taskmanager")
                 .build();
 
         RedisSinkBuilder<RedisMessage> sinkBuilder = new RedisSinkBuilder<>(new RedisPassthroughSerializer(), sinkConfig);
